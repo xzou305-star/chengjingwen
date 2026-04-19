@@ -1,0 +1,388 @@
+#!/usr/bin/env python3# -*- coding: utf-8 -*-
+"""
+骨骼骨折10分类 Web 应用（单文件版）
+自动寻找最新的训练输出文件夹，加载 ONNX 模型，提供网页上传预测功能。
+运行后访问 http://localhost:5000 即可。
+"""
+
+import os
+import glob
+import json
+import webbrowser
+import threading
+from flask import Flask, request, jsonify, render_template_string
+
+# ---------- 1. 自动定位最新的训练输出文件夹 ----------
+# 请根据实际情况修改 OUTPUT_BASE，例如：
+# OUTPUT_BASE = "/content/drive/MyDrive/2026_lecture/Medical_AI/1week/output"
+OUTPUT_BASE = "./"   # 默认当前目录，可改为训练输出父目录
+
+all_runs = glob.glob(os.path.join(OUTPUT_BASE, "run_*_low_memory"))
+if not all_runs:
+    raise FileNotFoundError(
+        f"未找到训练输出文件夹（run_*_low_memory），请检查 OUTPUT_BASE 路径：{OUTPUT_BASE}"
+    )
+LATEST_RUN = max(all_runs, key=os.path.getctime)
+print(f"✅ 使用模型输出：{LATEST_RUN}")
+
+# 加载训练摘要（获取类别名、图像尺寸、性能指标）
+summary_path = os.path.join(LATEST_RUN, "15_run_summary_final.json")
+with open(summary_path, "r", encoding="utf-8") as f:
+    summary = json.load(f)
+class_names = summary["dataset_info"]["class_names"]
+img_size = summary["hyperparams"]["img_size"]   # 应为 224
+test_acc = summary["test_info"]["test_acc_pct"]
+best_val_acc = summary["training_info"]["best_val_acc_pct"]
+roc_auc = summary["test_info"]["macro_roc_auc"]
+
+# 加载 ONNX 模型
+onnx_path = os.path.join(LATEST_RUN, "bone_fracture_model_final.onnx")
+if not os.path.exists(onnx_path):
+    raise FileNotFoundError(f"ONNX 模型不存在：{onnx_path}")
+import onnxruntime as ort
+ort_session = ort.InferenceSession(onnx_path, providers=['CPUExecutionProvider'])
+
+# 图像预处理（与训练时验证阶段一致）
+from PIL import Image
+import numpy as np
+from torchvision import transforms
+
+val_transform = transforms.Compose([
+    transforms.Resize((img_size, img_size)),
+    transforms.ToTensor(),
+    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+])
+
+def preprocess_image(image_bytes):
+    img = Image.open(image_bytes).convert("RGB")
+    img_tensor = val_transform(img)
+    return img_tensor.unsqueeze(0).numpy()   # (1,3,224,224)
+
+def predict(img_np):
+    ort_inputs = {ort_session.get_inputs()[0].name: img_np}
+    logits = ort_session.run(None, ort_inputs)[0]
+    probs = np.exp(logits) / np.sum(np.exp(logits), axis=1, keepdims=True)
+    pred_idx = int(np.argmax(probs[0]))
+    confidence = float(probs[0][pred_idx])
+    return pred_idx, confidence
+
+# ---------- 2. Flask 应用（内嵌 HTML/CSS/JS） ----------
+app = Flask(__name__)
+
+# 内嵌的 HTML 模板（包含样式和脚本）
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>骨骼骨折10分类AI系统</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+        }
+        body {
+            background: linear-gradient(145deg, #f5f7fc 0%, #e9eef5 100%);
+            padding: 2rem 1rem;
+            color: #1e2a3a;
+        }
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+        header {
+            text-align: center;
+            margin-bottom: 2rem;
+        }
+        header h1 {
+            font-size: 2rem;
+            background: linear-gradient(135deg, #1e3c72, #2b4c7c);
+            -webkit-background-clip: text;
+            background-clip: text;
+            color: transparent;
+        }
+        header p {
+            color: #4a627a;
+            margin-top: 0.5rem;
+        }
+        .main-panel {
+            background: white;
+            border-radius: 32px;
+            padding: 2rem;
+            margin-bottom: 2rem;
+            display: flex;
+            gap: 2rem;
+            flex-wrap: wrap;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.05);
+        }
+        .upload-area {
+            flex: 1;
+            background: #f8fafd;
+            border: 2px dashed #b9d0f0;
+            border-radius: 28px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 2rem;
+            cursor: pointer;
+            transition: 0.2s;
+        }
+        .upload-area:hover {
+            background: #eef3fc;
+            border-color: #2b6e9e;
+        }
+        .upload-icon {
+            font-size: 3rem;
+            margin-bottom: 1rem;
+        }
+        .btn {
+            background: #2c7da0;
+            color: white;
+            border: none;
+            padding: 0.6rem 1.5rem;
+            border-radius: 40px;
+            font-size: 1rem;
+            cursor: pointer;
+            margin-top: 1rem;
+        }
+        .btn:hover {
+            background: #1f5e7e;
+        }
+        .preview-area {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 1rem;
+        }
+        #previewImg {
+            max-width: 100%;
+            max-height: 260px;
+            border-radius: 20px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+        }
+        .result-card {
+            background: #f0f6fe;
+            border-radius: 24px;
+            padding: 1rem;
+            width: 100%;
+            text-align: center;
+        }
+        .pred-class {
+            font-size: 1.4rem;
+            font-weight: bold;
+            color: #1f6392;
+            margin: 0.5rem 0;
+        }
+        .confidence {
+            font-size: 1.2rem;
+            color: #2c7a4d;
+        }
+        .prob-bar-container {
+            background: #ddd;
+            border-radius: 20px;
+            margin-top: 0.8rem;
+            height: 12px;
+            width: 100%;
+        }
+        .prob-bar {
+            background: #2c7da0;
+            width: 0%;
+            height: 100%;
+            border-radius: 20px;
+            transition: width 0.3s;
+        }
+        .model-info {
+            display: flex;
+            gap: 1.5rem;
+            flex-wrap: wrap;
+        }
+        .info-card {
+            background: white;
+            border-radius: 24px;
+            padding: 1.2rem;
+            flex: 1;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.05);
+        }
+        .info-card h3 {
+            margin-bottom: 0.8rem;
+            border-left: 4px solid #2c7da0;
+            padding-left: 0.8rem;
+        }
+        .class-list {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+        }
+        .class-tag {
+            background: #e2eafc;
+            padding: 0.3rem 0.8rem;
+            border-radius: 40px;
+            font-size: 0.8rem;
+            font-weight: 500;
+        }
+        footer {
+            text-align: center;
+            margin-top: 2rem;
+            font-size: 0.8rem;
+            color: #6c86a3;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🦴 骨骼骨折10分类AI诊断系统</h1>
+            <p>基于 EfficientNet-B3 + ONNX 的实时骨折识别</p>
+        </header>
+
+        <div class="main-panel">
+            <div class="upload-area" id="uploadArea">
+                <div class="upload-icon">📸</div>
+                <p>点击或拖拽上传 X 光图像</p>
+                <button id="uploadBtn" class="btn">选择图像</button>
+                <input type="file" id="fileInput" accept="image/*" hidden>
+            </div>
+            <div class="preview-area" id="previewArea" style="display: none;">
+                <img id="previewImg" alt="预览图像">
+                <div class="result-card">
+                    <h3>诊断结果</h3>
+                    <div class="pred-class" id="predClass">-</div>
+                    <div class="confidence" id="confidence">-</div>
+                    <div class="prob-bar-container">
+                        <div class="prob-bar" id="probBar" style="width: 0%;"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="model-info">
+            <div class="info-card">
+                <h3>📊 模型性能</h3>
+                <ul>
+                    <li>✅ 测试集准确率: <strong>{{ test_acc }}%</strong></li>
+                    <li>⭐ 最优验证准确率: <strong>{{ best_val_acc }}%</strong></li>
+                    <li>📈 宏观ROC-AUC: <strong>{{ roc_auc }}</strong></li>
+                    <li>🏷️ 分类类别数: <strong>{{ class_names|length }}</strong></li>
+                </ul>
+            </div>
+            <div class="info-card">
+                <h3>🔬 支持的骨折类型</h3>
+                <div class="class-list">
+                    {% for cls in class_names %}
+                    <span class="class-tag">{{ cls }}</span>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+
+        <footer>
+            <p>⚡ 低内存优化版本 | 输入尺寸 224×224 | ONNX Runtime 推理</p>
+        </footer>
+    </div>
+
+    <script>
+        const uploadArea = document.getElementById('uploadArea');
+        const fileInput = document.getElementById('fileInput');
+        const uploadBtn = document.getElementById('uploadBtn');
+        const previewArea = document.getElementById('previewArea');
+        const previewImg = document.getElementById('previewImg');
+        const predClassSpan = document.getElementById('predClass');
+        const confidenceSpan = document.getElementById('confidence');
+        const probBar = document.getElementById('probBar');
+
+        uploadBtn.addEventListener('click', () => fileInput.click());
+        uploadArea.addEventListener('click', () => fileInput.click());
+
+        uploadArea.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            uploadArea.style.background = '#eef3fc';
+        });
+        uploadArea.addEventListener('dragleave', () => {
+            uploadArea.style.background = '#f8fafd';
+        });
+        uploadArea.addEventListener('drop', (e) => {
+            e.preventDefault();
+            uploadArea.style.background = '#f8fafd';
+            const file = e.dataTransfer.files[0];
+            if (file && file.type.startsWith('image/')) handleImage(file);
+        });
+
+        fileInput.addEventListener('change', (e) => {
+            if (e.target.files.length) handleImage(e.target.files[0]);
+        });
+
+        async function handleImage(file) {
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                previewImg.src = e.target.result;
+                previewArea.style.display = 'flex';
+                predClassSpan.innerText = '分析中...';
+                confidenceSpan.innerText = '--%';
+                probBar.style.width = '0%';
+            };
+            reader.readAsDataURL(file);
+
+            const formData = new FormData();
+            formData.append('file', file);
+            try {
+                const res = await fetch('/predict', { method: 'POST', body: formData });
+                const data = await res.json();
+                if (data.error) {
+                    predClassSpan.innerText = '错误';
+                    confidenceSpan.innerText = data.error;
+                } else {
+                    predClassSpan.innerText = data.class;
+                    confidenceSpan.innerText = `${data.confidence}%`;
+                    probBar.style.width = `${data.confidence}%`;
+                }
+            } catch (err) {
+                predClassSpan.innerText = '请求失败';
+                confidenceSpan.innerText = err.message;
+            }
+        }
+    </script>
+</body>
+</html>
+"""
+
+@app.route('/')
+def index():
+    return render_template_string(
+        HTML_TEMPLATE,
+        class_names=class_names,
+        test_acc=test_acc,
+        best_val_acc=best_val_acc,
+        roc_auc=roc_auc
+    )
+
+@app.route('/predict', methods=['POST'])
+def predict_api():
+    if 'file' not in request.files:
+        return jsonify({'error': '未上传文件'}), 400
+    file = request.files['file']
+    if file.filename == '':
+        return jsonify({'error': '文件名为空'}), 400
+    try:
+        img_np = preprocess_image(file)
+        pred_idx, confidence = predict(img_np)
+        return jsonify({
+            'class': class_names[pred_idx],
+            'confidence': round(confidence * 100, 2)
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+# ---------- 3. 启动服务器并自动打开浏览器 ----------
+if __name__ == '__main__':
+    # 自动打开浏览器
+    def open_browser():
+        webbrowser.open_new('http://127.0.0.1:5000/')
+    threading.Timer(1.5, open_browser).start()
+    print("🚀 服务器启动中... 浏览器将自动打开")
+    print("📁 若浏览器未自动打开，请手动访问 http://127.0.0.1:5000")
+    app.run(debug=False, host='0.0.0.0', port=5000)
